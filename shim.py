@@ -22,7 +22,7 @@ from inkling import InklingError, chat
 from inkling_prompt import build_messages, extract_tool_call
 
 DEFAULT_MODEL = "inkling"
-MAX_STEPS = 8
+MAX_STEPS = 3
 
 
 def _resp(content: str | None = None, tool_calls: list | None = None, model: str = DEFAULT_MODEL) -> dict:
@@ -64,16 +64,27 @@ def _tool_call(call: dict, model: str) -> dict:
 
 
 def _completion(messages: list[dict], tools: list[dict], model: str) -> tuple[dict, str | None]:
+    started = time.time()
     system_prompt, user_prompt = build_messages(messages, tools)
-    for _ in range(MAX_STEPS):
+    print(f"[shim] model call: {len(user_prompt)} chars prompt, {len(tools)} tools", file=sys.stderr)
+    for attempt in range(1, MAX_STEPS + 1):
+        if time.time() - started > 240:
+            return _resp(content="[hermes-inkling] timed out waiting for the model", model=model), None
+        attempt_start = time.time()
         try:
-            text = str(chat(user_prompt, system_prompt=system_prompt, max_new_tokens=2048, reasoning_effort="low"))
+            text = str(
+                chat(user_prompt, system_prompt=system_prompt, max_new_tokens=1024, reasoning_effort="low")
+            )
         except InklingError as e:
             return _resp(content=f"[hermes-inkling] {e}", model=model), None
         except Exception as e:  # noqa: BLE001
             return _resp(content=f"[hermes-inkling] {type(e).__name__}: {e}", model=model), None
-
+        elapsed = time.time() - attempt_start
         call = extract_tool_call(text)
+        print(
+            f"[shim] attempt {attempt}: {len(text)} chars in {elapsed:.1f}s, tool_call={bool(call)}",
+            file=sys.stderr,
+        )
         if call:
             return _tool_call(call, model), None
         if text.strip():
