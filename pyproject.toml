@@ -5,13 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hermes-inkling"
 version = "0.1.0"
-description = "Python client for the Beexly/hermes-inkling Gradio Space (/chat and /agent_run)"
+description = "Python client + OpenAI-compatible shim for the Beexly/hermes-inkling Gradio Space (/chat and /agent_run)"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["gradio_client>=1.0"]
 
 [project.scripts]
 hermes-inkling = "cli:main_cli"
+hermes-inkling-shim = "shim:main"
 
 [tool.setuptools]
-py-modules = ["inkling", "cli"]
+py-modules = ["inkling", "cli", "shim", "inkling_prompt"]
