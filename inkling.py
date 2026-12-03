@@ -137,6 +137,44 @@ def chat(
     return result
 
 
+def iter_chat(
+    message: str,
+    system_prompt: str = "",
+    max_new_tokens: float = 1024,
+    reasoning_effort: str = "low",
+    token: str | None = None,
+    space: str = DEFAULT_SPACE,
+    ready_timeout: int = DEFAULT_READY_TIMEOUT,
+):
+    """Yield text deltas from /chat as the model generates them.
+
+    /chat is a Gradio generator, so the queue exposes intermediate outputs.
+    predict() returns only the final value; submit() returns a Job that can be
+    iterated to get each output as it arrives. If an endpoint ever stops being
+    a generator, this still works — it simply yields the single final value.
+    """
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("message must be a non-empty string")
+    max_new_tokens = max(CHAT_MIN_TOKENS, min(CHAT_MAX_TOKENS, float(max_new_tokens)))
+
+    client = _get_client(token, space, ready_timeout)
+    job = client.submit(
+        message=message,
+        system_prompt=system_prompt or "",
+        max_new_tokens=max_new_tokens,
+        reasoning_effort=_check_effort(reasoning_effort),
+        api_name="/chat",
+    )
+    for out in job:
+        if out is None:
+            continue
+        if isinstance(out, str):
+            if out:
+                yield out
+        else:
+            yield str(out)
+
+
 @dataclass
 class AgentRun:
     """Result of /agent_run."""
