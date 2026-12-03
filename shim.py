@@ -58,8 +58,15 @@ def _tool_call(call, model):
 
 
 def _attempt_stream(user_prompt, system_prompt, on_delta, max_new_tokens):
-    """One /chat call forwarded chunk by chunk. Returns (text, tool_call)."""
+    """One /chat call forwarded chunk by chunk. Returns (text, tool_call).
+
+    The Space yields cumulative snapshots of the answer (each chunk contains
+    everything generated so far), not deltas, so only the new suffix is sent.
+    A prefix that looks like a tool call is buffered until the call is
+    complete, so Hermes never receives half a tool-call JSON.
+    """
     full = ""
+    prev = ""
     mode = "decide"
     chunks = 0
     t0 = time.time()
@@ -70,9 +77,15 @@ def _attempt_stream(user_prompt, system_prompt, on_delta, max_new_tokens):
             t_first = time.time()
         if chunk.strip() in ("…", "..."):
             continue
-        full += chunk
+        if chunk.startswith(prev):
+            delta = chunk[len(prev):]
+        else:
+            delta = chunk
+        prev = chunk
+        full = chunk
         if mode == "text":
-            on_delta(chunk)
+            if delta:
+                on_delta(delta)
             continue
         call = extract_tool_call(full)
         if call:
@@ -80,10 +93,10 @@ def _attempt_stream(user_prompt, system_prompt, on_delta, max_new_tokens):
         if full.lstrip().startswith(("{", "```")):
             if len(full) < 2000:
                 continue
-            on_delta(full)
+            on_delta(delta)
             mode = "text"
         else:
-            on_delta(full)
+            on_delta(delta)
             mode = "text"
     print(
         f"[shim] iter_chat: {chunks} chunk(s), {len(full)} chars, first at {t_first - t0:.2f}s",
