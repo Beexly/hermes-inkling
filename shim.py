@@ -61,7 +61,13 @@ def _attempt_stream(user_prompt, system_prompt, on_delta, max_new_tokens):
     """One /chat call forwarded chunk by chunk. Returns (text, tool_call)."""
     full = ""
     mode = "decide"
+    chunks = 0
+    t0 = time.time()
+    t_first = None
     for chunk in iter_chat(user_prompt, system_prompt=system_prompt, max_new_tokens=max_new_tokens, space=SPACE):
+        chunks += 1
+        if t_first is None:
+            t_first = time.time()
         if chunk.strip() in ("…", "..."):
             continue
         full += chunk
@@ -79,13 +85,16 @@ def _attempt_stream(user_prompt, system_prompt, on_delta, max_new_tokens):
         else:
             on_delta(full)
             mode = "text"
+    print(
+        f"[shim] iter_chat: {chunks} chunk(s), {len(full)} chars, first at {t_first - t0:.2f}s",
+        file=sys.stderr,
+    )
     call = extract_tool_call(full)
     if call:
         return "", call
     if mode == "decide" and full.strip():
         on_delta(full)
     return full, None
-
 
 def _completion(messages, tools, model, max_new_tokens=1024):
     started = time.time()
