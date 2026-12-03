@@ -1,0 +1,53 @@
+{
+  "space": "Beexly/hermes-inkling",
+  "space_sha": "3c07ded2f3be23681b103c19a1fd49a8ebe55c95",
+  "verified_utc": "2026-12-03T21:31:00Z/2026-12-03T21:37:00Z",
+  "endpoints": {
+    "/chat": {
+      "positive_result": {
+        "ok": true,
+        "output": "cli-chat-ok",
+        "via": "hermes-inkling chat \"Reply with exactly: cli-chat-ok\" --tokens 256 --json",
+        "at_utc": "2026-12-03T21:31:00Z"
+      },
+      "earlier_raw_check": {
+        "ok": true,
+        "output": "hello-from-inkling",
+        "via": "gradio_client Client.predict(api_name=\"/chat\")",
+        "at_utc": "2026-12-03T21:18:00Z"
+      }
+    },
+    "/agent_run": {
+      "positive_result": {
+        "ok": true,
+        "final_answer": "agent-ok",
+        "tool_trace": {
+          "steps": [],
+          "stop_reason": "final_answer",
+          "usage": {"prompt_tokens": 453, "completion_tokens": 52, "total_tokens": 505}
+        },
+        "via": "gradio_client Client.predict(task=..., max_steps=2, max_tokens=256, api_name=\"/agent_run\")",
+        "at_utc": "2026-12-03T21:31:00Z",
+        "note": "No tools needed for the trivial task, so steps is empty; the loop still ran to a final answer."
+      },
+      "post_quota_behavior": {
+        "ok": false,
+        "error": "InklingError: ZeroGPU quota exhausted ... (You have exceeded your ZeroGPU runs limit ...)",
+        "exit_code": 1,
+        "via": "hermes-inkling agent ... --json / hermes-inkling chat ... --json",
+        "at_utc": "2026-12-03T21:37:00Z",
+        "note": "Anonymous callers hit the rolling ZeroGPU quota window. The client surfaces this as a clean failure (exit 1, ok:false) instead of a fake answer. Positive /agent_run runs need quota or a token with quota."
+      }
+    },
+    "runtime": {
+      "stage_when_checked": "RUNNING",
+      "hardware": "zero-a10g",
+      "api_info_s": 0.1,
+      "note": "The Space is up and /gradio_api/info responds; inference is gated by the ZeroGPU quota, not by app health."
+    }
+  },
+  "not_yet_verified": [
+    "Positive /agent_run through the installed CLI after the quota window refilled (the earlier positive was via the raw gradio_client call before the gate).",
+    "Long-generation timing vs. the 360s duration estimator (needs the 1024-token proof case)."
+  ]
+}

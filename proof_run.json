@@ -1,0 +1,36 @@
+{
+  "finished_utc": "2026-12-03T21:37:52Z",
+  "checks": {
+    "basic_chat": {
+      "status": "BLOCKED",
+      "ok": false,
+      "detail": "quota: ZeroGPU quota exhausted. This Space runs on the caller's ZeroGPU quota, which refills on a rolling window \u2014 wait for the reset and try again, or call the API with a Hugging Face token that has quota available. (Details: You have exceeded your ZeroGPU runs limit. Authenticate with a Hugging Face token for more quota - https://huggingface.co/settings/tokens)"
+    },
+    "error_path": {
+      "status": "PASS",
+      "ok": true,
+      "detail": "rejected locally: reasoning_effort must be one of ('none', 'minimal', 'low', 'medium', 'high'), got 'turbo'"
+    },
+    "code_fix": {
+      "status": "BLOCKED",
+      "ok": false,
+      "detail": "quota: ZeroGPU quota exhausted. This Space runs on the caller's ZeroGPU quota, which refills on a rolling window \u2014 wait for the reset and try again, or call the API with a Hugging Face token that has quota available. (Details: You have exceeded your ZeroGPU runs limit. Authenticate with a Hugging Face token for more quota - https://huggingface.co/settings/tokens)"
+    },
+    "long_generation": {
+      "status": "BLOCKED",
+      "ok": false,
+      "detail": "quota: ZeroGPU quota exhausted. This Space runs on the caller's ZeroGPU quota, which refills on a rolling window \u2014 wait for the reset and try again, or call the API with a Hugging Face token that has quota available. (Details: You have exceeded your ZeroGPU runs limit. Authenticate with a Hugging Face token for more quota - https://huggingface.co/settings/tokens)"
+    },
+    "agent_research": {
+      "status": "BLOCKED",
+      "ok": false,
+      "detail": "quota: ZeroGPU quota exhausted. This Space runs on the caller's ZeroGPU quota, which refills on a rolling window \u2014 wait for the reset and try again, or call the API with a Hugging Face token that has quota available. (Details: You have exceeded your ZeroGPU runs limit. Authenticate with a Hugging Face token for more quota - https://huggingface.co/settings/tokens)"
+    }
+  },
+  "summary": {
+    "PASS": 1,
+    "FAIL": 0,
+    "BLOCKED": 4,
+    "ran": 5
+  }
+}
