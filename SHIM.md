@@ -53,9 +53,10 @@ custom-provider map and aliases.
   returns that as an OpenAI tool message, Hermes executes the tool with its own
   permissions, and posts the result back as a `tool` message; the shim feeds it
   into the next call. Up to 8 rounds per request.
-- No token streaming: each round trip is one whole response, so long tool loops
-  feel slow, and each round re-sends the full transcript (slower and larger as
-  the session grows).
+- The stream opens immediately, but the reply text arrives as one block when
+  the model returns (this shim does not forward partial tokens yet), so long
+  generations look idle for the duration. Each round also re-sends the full
+  transcript, so long sessions get slower and larger.
 - Tool reliability depends on Inkling emitting valid JSON. If it doesn't, you get
   plain text and Hermes answers from that — no crash.
 - The Space's ZeroGPU quota applies to every call. A refusal comes back as text

@@ -111,47 +111,76 @@ class Handler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             self._send(400, {"error": "invalid JSON body"})
             return
+        streaming = bool(body.get("stream"))
+        if streaming:
+            self._stream_begin()
         result, error = _completion(
             body.get("messages") or [], body.get("tools") or [], body.get("model") or DEFAULT_MODEL
         )
-        if error:
+        if streaming:
+            self._stream_end(result, error)
+        elif error:
             self._send(502, {"error": error})
-            return
-        if body.get("stream"):
-            self._stream(result)
-            return
-        self._send(200, result)
+        else:
+            self._send(200, result)
 
-    def _stream(self, result: dict) -> None:
-        choice = result["choices"][0]
-        message = choice["message"]
-        delta: dict = {"role": "assistant"}
-        if message.get("content"):
-            delta["content"] = message["content"]
-        if message.get("tool_calls"):
-            delta["tool_calls"] = [
-                {
-                    "index": 0,
-                    "id": tc["id"],
-                    "type": "function",
-                    "function": {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]},
-                }
-                for tc in message["tool_calls"]
-            ]
-        events = [
-            {"object": "chat.completion.chunk", "choices": [{"delta": delta, "index": 0}]},
-            {"object": "chat.completion.chunk", "choices": [{"delta": {}, "finish_reason": choice["finish_reason"], "index": 0}]},
-            None,
-        ]
-        payload = b"".join(
-            b"data: " + (b"[DONE]" if e is None else json.dumps(e).encode()) + b"\n\n" for e in events
-        )
+    def _stream_begin(self) -> None:
+        """Open the SSE stream immediately.
+
+        The underlying Space call is one-shot (this shim does not forward partial
+        tokens), so bytes are buffered until it returns. Emitting the headers and
+        an opening chunk here keeps the client's stream watchdog from firing
+        during a slow model call.
+        """
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
-        self.wfile.write(payload)
+        self._write_chunk(
+            json.dumps(
+                {
+                    "object": "chat.completion.chunk",
+                    "choices": [{"delta": {"role": "assistant"}, "index": 0}],
+                }
+            ).encode()
+        )
+
+    def _stream_end(self, result: dict, error: str | None) -> None:
+        if error:
+            events = [None, {"error": error}]
+        else:
+            choice = result["choices"][0]
+            message = choice["message"]
+            delta: dict = {"role": "assistant"}
+            if message.get("content"):
+                delta["content"] = message["content"]
+            if message.get("tool_calls"):
+                delta["tool_calls"] = [
+                    {
+                        "index": 0,
+                        "id": tc["id"],
+                        "type": "function",
+                        "function": {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]},
+                    }
+                    for tc in message["tool_calls"]
+                ]
+            events = [
+                {"object": "chat.completion.chunk", "choices": [{"delta": delta, "index": 0}]},
+                {
+                    "object": "chat.completion.chunk",
+                    "choices": [{"delta": {}, "finish_reason": choice["finish_reason"], "index": 0}],
+                },
+                None,
+            ]
+        for event in events:
+            payload = b"[DONE]" if event is None else json.dumps(event).encode()
+            self._write_chunk(b"data: " + payload + b"\n\n")
+        self._write_chunk(b"")
+
+    def _write_chunk(self, data: bytes) -> None:
+        self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+        self.wfile.flush()
 
     def log_message(self, fmt, *args) -> None:
         print(f"[shim] {fmt % args}", file=sys.stderr)
