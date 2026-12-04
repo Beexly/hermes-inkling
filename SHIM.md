@@ -94,7 +94,7 @@ and prefill cost grows with prompt size, so the shim budgets what it sends:
 | INKLING_DAILY_GPU_MIN | 10 | Inkling GPU-minutes per day (0 = never). Unused days bank up to 3 days. Ledger: `~/.hermes-inkling/gpu_ledger.json` |
 | INKLING_LONG_CHARS | 100000 | conversations longer than this go straight to the free 1M-context models |
 | INKLING_FALLBACK_MODEL | nemotron-3.5-lightning, nemotron-3-ultra-550b, particle-1, gemma-4-31b (all `:free`) | comma list, tried in order |
-| INKLING_CONTEXT | 32768 | context length advertised on /v1/models so Hermes compresses early |
+| INKLING_CONTEXT | 262144 | context length advertised on /v1/models (Hermes rejects anything under 64K; floor enforced) |
 
 Failures (quota exhausted, Space paused) come back as a normal assistant message
 starting `[hermes-inkling]`, not an SSE error, so clients do not retry-storm.

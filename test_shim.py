@@ -431,6 +431,7 @@ class HttpStreamTests(unittest.TestCase):
         conn.request("GET", "/v1/models")
         data = json.loads(conn.getresponse().read())
         self.assertEqual(data["data"][0]["context_length"], shim.CONTEXT_LENGTH)
+        self.assertGreaterEqual(shim.CONTEXT_LENGTH, 64000)  # Hermes minimum
         conn.close()
 
 

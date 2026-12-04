@@ -42,7 +42,10 @@ def _env_int(name: str, default: int) -> int:
 
 MAX_STEPS = _env_int("INKLING_MAX_ATTEMPTS", 2)  # each retry costs GPU seconds
 READY_TIMEOUT = _env_int("INKLING_READY_TIMEOUT", 45)  # fail fast if the Space is paused
-CONTEXT_LENGTH = _env_int("INKLING_CONTEXT", 32768)  # advertised to Hermes for compression
+# Advertised to Hermes. Hermes refuses models below 64K, and compresses at roughly half of
+# this, so 262144 means ~130K-token conversations: long ones go to the free 1M-context
+# models (see LONG_CHARS) and Inkling only ever sees the trimmed slice.
+CONTEXT_LENGTH = max(65536, _env_int("INKLING_CONTEXT", 262144))
 DEFAULT_EFFORT = os.environ.get("INKLING_EFFORT", "minimal")
 if DEFAULT_EFFORT not in REASONING_EFFORTS:
     DEFAULT_EFFORT = "minimal"
