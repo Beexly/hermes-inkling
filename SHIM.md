@@ -88,9 +88,11 @@ and prefill cost grows with prompt size, so the shim budgets what it sends:
 | INKLING_HISTORY_CHARS | 12000 | conversation turns, oldest dropped first |
 | INKLING_TOOL_RESULT_CHARS | 3000 | each tool result (head + tail kept) |
 | INKLING_TOOL_DESC_CHARS / INKLING_TOOLS_CHARS | 160 / 3500 | tool listing |
-| INKLING_EFFORT | low | none, minimal, low, medium, high (run `bench_effort.py` to choose) |
+| INKLING_EFFORT | minimal | none, minimal, low, medium, high (run `bench_effort.py` to choose) |
 | INKLING_READY_TIMEOUT | 45 | seconds to wait for a paused/starting Space before failing fast |
 | INKLING_MAX_ATTEMPTS | 2 | retries on an empty answer (each costs GPU seconds) |
+| INKLING_DAILY_GPU_MIN | 5 | Inkling GPU-minutes per day (0 = never); ledger in `~/.hermes-inkling/gpu_ledger.json` |
+| INKLING_FALLBACK_MODEL | nvidia/nemotron-3.5-lightning:free | free OpenRouter model used when Inkling is spent/down |
 | INKLING_CONTEXT | 32768 | context length advertised on /v1/models so Hermes compresses early |
 
 Failures (quota exhausted, Space paused) come back as a normal assistant message
@@ -104,3 +106,16 @@ text as if it were the answer, then replaces it with the clean answer at the end
 The shim never sends the clean answer twice, but thinking text can still appear in
 the stream. The permanent fix is on the Space side: see `docs/SPACE_PATCH.md`.
 Offline tests: `py -m unittest -v test_shim`.
+
+## Free-first fallback
+
+Order of use: Inkling while the daily GPU budget lasts, then a free OpenRouter model.
+The fallback also kicks in when ZeroGPU quota is exhausted, the Space is paused, or
+Inkling produced no answer, but never after Inkling has already started answering
+(a half-answer is not replayed). The original, untrimmed request is forwarded, and
+the reply starts with one line saying who answered and why. The OpenRouter key is
+read from `OPENROUTER_API_KEY` or Hermes' own `.env`; it is never logged.
+`/health` shows `gpu_seconds_today`, `gpu_budget_seconds` and the active fallback.
+
+Measured on the live Space (single samples, count-to-8 prompt): `none` 31.6 s total,
+`minimal` 16.9 s. The model thinks at every setting, so `minimal` is the default.

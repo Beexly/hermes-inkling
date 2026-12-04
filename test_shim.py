@@ -2,6 +2,8 @@
 
 import http.client
 import json
+import os
+import tempfile
 import threading
 import time
 import unittest
@@ -134,6 +136,29 @@ class ErrorTextTests(unittest.TestCase):
         self.assertIn("paused or still starting", msg)
 
 
+class FakeUpstream:
+    """Stands in for the OpenRouter SSE response."""
+
+    def __init__(self, lines):
+        self.lines = lines
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def __iter__(self):
+        return iter(self.lines)
+
+
+UPSTREAM = [
+    b'data: {"choices":[{"index":0,"delta":{"content":"Hel"}}]}\n', b"\n",
+    b'data: {"choices":[{"index":0,"delta":{"content":"lo"}}]}\n', b"\n",
+    b"data: [DONE]\n", b"\n",
+]
+
+
 class FakeSpace:
     """Replaces shim.iter_chat; yields snapshots with a delay between them."""
 
@@ -157,11 +182,40 @@ class HttpStreamTests(unittest.TestCase):
         cls.port = cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
         cls._orig = shim.iter_chat
+        cls._orig_key, cls._orig_open = shim.openrouter_key, shim.open_fallback
+        cls._tmp = tempfile.mkdtemp()
+        os.environ["INKLING_LEDGER"] = os.path.join(cls._tmp, "ledger.json")
 
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
         shim.iter_chat = cls._orig
+        shim.openrouter_key, shim.open_fallback = cls._orig_key, cls._orig_open
+        os.environ.pop("INKLING_LEDGER", None)
+
+    def setUp(self):
+        shim.openrouter_key = lambda: None  # no network fallback unless a test opts in
+        shim.open_fallback = lambda payload, key: self.fail("unexpected fallback call")
+        os.environ.pop("INKLING_DAILY_GPU_MIN", None)
+        try:
+            os.remove(os.environ["INKLING_LEDGER"])
+        except OSError:
+            pass
+
+    def frames_text(self, lines):
+        frames = [json.loads(l[6:]) for l in lines if l.startswith("data: {")]
+        return frames, "".join(f["choices"][0]["delta"].get("content", "") or "" for f in frames)
+
+    def use_fallback(self, up_lines):
+        captured = {}
+        shim.openrouter_key = lambda: "test-key"
+
+        def fake_open(payload, key):
+            captured["payload"], captured["key"] = payload, key
+            return FakeUpstream(up_lines)
+
+        shim.open_fallback = fake_open
+        return captured
 
     def post_stream(self, fake, content="Count from 1 to 5", extra=None):
         shim.iter_chat = fake
@@ -271,6 +325,73 @@ class HttpStreamTests(unittest.TestCase):
         self.assertEqual(r2.status, 200)
         self.assertTrue(json.loads(r2.read())["ok"])
         conn.close()
+
+    def test_quota_falls_back_to_free_model_with_original_prompt(self):
+        cap = self.use_fallback(UPSTREAM)
+        fake = FakeSpace(exc=InklingError("ZeroGPU quota exhausted ... Try again in 1:00:00"))
+        tools = [{"type": "function", "function": {"name": "terminal", "description": "d"}}]
+        resp, lines, _ = self.post_stream(fake, extra={"reasoning_effort": "high", "tools": tools, "temperature": 0.3})
+        frames, text = self.frames_text(lines)
+        self.assertIn("ZeroGPU quota exhausted; answered by " + shim.FALLBACK_MODEL, text)
+        self.assertTrue(text.endswith("Hello"))
+        self.assertEqual(lines[-1], "data: [DONE]")
+        p = cap["payload"]
+        self.assertEqual((p["model"], p["stream"], p["temperature"], p["tools"]), (shim.FALLBACK_MODEL, True, 0.3, tools))
+        self.assertNotIn("reasoning_effort", p)
+        self.assertEqual(p["messages"][0]["content"], "Count from 1 to 5")  # untrimmed original
+        self.assertEqual(cap["key"], "test-key")
+
+    def test_daily_budget_spent_skips_inkling_entirely(self):
+        os.environ["INKLING_DAILY_GPU_MIN"] = "1"
+        shim.add_gpu_seconds(61)
+        self.use_fallback(UPSTREAM)
+        fake = FakeSpace(["should not run"])
+        _, lines, _ = self.post_stream(fake)
+        _, text = self.frames_text(lines)
+        self.assertEqual(len(fake.calls), 0)
+        self.assertIn("daily Inkling GPU budget (1 min) used", text)
+        self.assertTrue(text.endswith("Hello"))
+
+    def test_inkling_calls_are_charged_to_the_ledger(self):
+        before = shim.gpu_seconds_today()
+        self.post_stream(FakeSpace(["a", "ab", "abc"], delay=0.2))
+        self.assertGreater(shim.gpu_seconds_today() - before, 0.5)
+        self.post_stream(FakeSpace(exc=InklingError("ZeroGPU quota exhausted")))  # refused call costs nothing
+        mid = shim.gpu_seconds_today()
+        self.assertLess(mid - before, 5)
+
+    def test_no_key_gives_readable_message_with_reset_time(self):
+        fake = FakeSpace(exc=InklingError("ZeroGPU quota exhausted ... Try again in 19:27:54"))
+        _, lines, _ = self.post_stream(fake)
+        _, text = self.frames_text(lines)
+        self.assertIn("19:27:54", text)
+        self.assertIn("free fallback unavailable", text)
+
+    def test_no_fallback_after_partial_output(self):
+        def partial(message, **kw):
+            yield "abc"
+            raise RuntimeError("boom")
+
+        shim.open_fallback = lambda payload, key: self.fail("must not fall back mid-answer")
+        shim.openrouter_key = lambda: "test-key"
+        _, lines, _ = self.post_stream(partial)
+        _, text = self.frames_text(lines)
+        self.assertTrue(text.startswith("abc"))
+        self.assertIn("boom", text)
+
+    def test_fallback_http_error_is_reported_not_raised(self):
+        shim.openrouter_key = lambda: "test-key"
+
+        def boom(payload, key):
+            import urllib.error
+            raise urllib.error.HTTPError("u", 429, "Too Many", {}, None)
+
+        shim.open_fallback = boom
+        fake = FakeSpace(exc=InklingError("ZeroGPU quota exhausted"))
+        _, lines, _ = self.post_stream(fake)
+        _, text = self.frames_text(lines)
+        self.assertIn("HTTP 429", text)
+        self.assertEqual(lines[-1], "data: [DONE]")
 
     def test_models_advertises_context_length(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)

@@ -14,8 +14,12 @@ import os
 import re
 import sys
 import time
+import threading
+import urllib.error
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from inkling import DEFAULT_SPACE, REASONING_EFFORTS, InklingError, chat, iter_chat
 from inkling_prompt import build_messages, extract_tool_call
@@ -38,12 +42,114 @@ def _env_int(name: str, default: int) -> int:
 MAX_STEPS = _env_int("INKLING_MAX_ATTEMPTS", 2)  # each retry costs GPU seconds
 READY_TIMEOUT = _env_int("INKLING_READY_TIMEOUT", 45)  # fail fast if the Space is paused
 CONTEXT_LENGTH = _env_int("INKLING_CONTEXT", 32768)  # advertised to Hermes for compression
-DEFAULT_EFFORT = os.environ.get("INKLING_EFFORT", "low")
+DEFAULT_EFFORT = os.environ.get("INKLING_EFFORT", "minimal")
 if DEFAULT_EFFORT not in REASONING_EFFORTS:
-    DEFAULT_EFFORT = "low"
+    DEFAULT_EFFORT = "minimal"
 # Hermes sends reasoning_effort (often "high") on every call. Thinking tokens are
 # GPU seconds on a metered quota, so the shim's own setting wins unless opted in.
 CLIENT_EFFORT = os.environ.get("INKLING_CLIENT_EFFORT", "0") == "1"
+
+# --- free fallback + GPU budget ------------------------------------------------
+# Inkling runs on metered ZeroGPU. The shim keeps a per-day ledger of GPU seconds
+# (wall time of each Inkling call, which slightly over-counts) and, once the daily
+# budget is spent or Inkling is unavailable, forwards the request to a free
+# OpenRouter model instead of failing. 0 minutes = never use Inkling; unset = 5.
+FALLBACK_MODEL = os.environ.get("INKLING_FALLBACK_MODEL", "nvidia/nemotron-3.5-lightning:free")
+FALLBACK_URL = os.environ.get("INKLING_FALLBACK_URL", "https://openrouter.ai/api/v1/chat/completions")
+FALLBACK_FIELDS = ("messages", "tools", "tool_choice", "temperature", "top_p", "max_tokens", "stop")
+_LEDGER_LOCK = threading.Lock()
+
+
+def _daily_budget_sec() -> float:
+    try:
+        return max(0.0, float(os.environ.get("INKLING_DAILY_GPU_MIN", "5"))) * 60
+    except ValueError:
+        return 300.0
+
+
+def _ledger_path() -> Path:
+    return Path(os.environ.get("INKLING_LEDGER") or (Path.home() / ".hermes-inkling" / "gpu_ledger.json"))
+
+
+def gpu_seconds_today() -> float:
+    try:
+        data = json.loads(_ledger_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0.0
+    return float(data.get("seconds", 0)) if data.get("date") == time.strftime("%Y-%m-%d") else 0.0
+
+
+def add_gpu_seconds(seconds: float) -> None:
+    with _LEDGER_LOCK:
+        path = _ledger_path()
+        total = gpu_seconds_today() + max(0.0, seconds)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps({"date": time.strftime("%Y-%m-%d"), "seconds": round(total, 1)}), encoding="utf-8")
+        except OSError as e:
+            print(f"[shim] could not write GPU ledger: {e}", file=sys.stderr)
+
+
+def budget_exhausted() -> bool:
+    return gpu_seconds_today() >= _daily_budget_sec()
+
+
+def openrouter_key():
+    """Key from the environment or Hermes' own .env. Never logged or printed."""
+    key = os.environ.get("OPENROUTER_API_KEY")
+    if key:
+        return key.strip()
+    candidates = [os.environ.get("HERMES_ENV_FILE")]
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        candidates.append(str(Path(local) / "hermes" / ".env"))
+    candidates.append(str(Path.home() / ".hermes" / ".env"))
+    for c in candidates:
+        if not c:
+            continue
+        try:
+            for line in Path(c).read_text(encoding="utf-8").splitlines():
+                if line.startswith("OPENROUTER_API_KEY="):
+                    val = line.split("=", 1)[1].strip().strip("'\"")
+                    if val:
+                        return val
+        except OSError:
+            continue
+    return None
+
+
+def fallback_payload(body: dict, stream: bool) -> dict:
+    payload = {k: body[k] for k in FALLBACK_FIELDS if body.get(k) is not None}
+    payload["model"] = FALLBACK_MODEL
+    payload["stream"] = stream
+    return payload
+
+
+def open_fallback(payload: dict, key: str):
+    req = urllib.request.Request(
+        FALLBACK_URL,
+        data=json.dumps(payload).encode(),
+        headers={
+            "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json",
+            "X-Title": "hermes-inkling-shim",
+        },
+    )
+    return urllib.request.urlopen(req, timeout=120)
+
+
+def short_reason(error) -> str:
+    low = str(error or "").lower()
+    if "quota" in low:
+        return "ZeroGPU quota exhausted"
+    if "not responding" in low or "did not become ready" in low:
+        return "Inkling Space not running"
+    return "Inkling gave no answer"
+
+
+def used_no_gpu(error) -> bool:
+    low = str(error or "").lower()
+    return "quota" in low or "not responding" in low
 
 
 def _sse(obj) -> bytes:
@@ -293,7 +399,11 @@ class Handler(BaseHTTPRequestHandler):
                 "max_model_len": CONTEXT_LENGTH,
             }]})
         elif self.path in ("/health", "/healthz"):
-            self._send(200, {"ok": True, "model": DEFAULT_MODEL, "space": SPACE, "effort": DEFAULT_EFFORT})
+            self._send(200, {
+                "ok": True, "model": DEFAULT_MODEL, "space": SPACE, "effort": DEFAULT_EFFORT,
+                "gpu_seconds_today": round(gpu_seconds_today()), "gpu_budget_seconds": round(_daily_budget_sec()),
+                "fallback": FALLBACK_MODEL if openrouter_key() else None,
+            })
         else:
             self._send(404, {"error": "not found"})
 
@@ -319,15 +429,40 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             max_tokens = 1024
         if body.get("stream"):
-            self._stream(messages, tools, model, max_tokens, effort)
+            self._stream(body, messages, tools, model, max_tokens, effort)
             return
-        result, error = _completion(messages, tools, model, max_tokens, effort)
-        if error:
-            self._send(502, {"error": error})
-        else:
-            self._send(200, result)
+        self._non_stream(body, messages, tools, model, max_tokens, effort)
 
-    def _stream(self, messages, tools, model, max_tokens, effort):
+    def _non_stream(self, body, messages, tools, model, max_tokens, effort):
+        error, reason = None, None
+        if budget_exhausted():
+            reason = f"daily Inkling GPU budget ({_daily_budget_sec() / 60:g} min) used"
+        else:
+            t0 = time.time()
+            result, error = _completion(messages, tools, model, max_tokens, effort)
+            if not used_no_gpu(error):
+                add_gpu_seconds(time.time() - t0)
+            if not error:
+                self._send(200, result)
+                return
+            reason = short_reason(error)
+        key = openrouter_key()
+        if key:
+            try:
+                with open_fallback(fallback_payload(body, False), key) as resp:
+                    out = json.loads(resp.read())
+                msg = (out.get("choices") or [{}])[0].get("message") or {}
+                if isinstance(msg.get("content"), str):
+                    msg["content"] = f"[hermes-inkling] {reason}; answered by {FALLBACK_MODEL}.\n\n" + msg["content"]
+                self._send(200, out)
+                return
+            except Exception as e:  # noqa: BLE001
+                why = f"{type(e).__name__}"
+        else:
+            why = "no OPENROUTER_API_KEY found"
+        self._send(502, {"error": error or f"[hermes-inkling] {reason}; free fallback unavailable: {why}"})
+
+    def _stream(self, body, messages, tools, model, max_tokens, effort):
         rid = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
 
@@ -341,20 +476,43 @@ class Handler(BaseHTTPRequestHandler):
             })
 
         self._stream_begin(frame({"role": "assistant"}))
-        try:
-            result, error = _completion_stream(
-                messages, tools, lambda s: self._write_chunk(frame({"content": s})), model, max_tokens, effort,
+        emitted = []
+
+        def on_delta(s):
+            emitted.append(1)
+            self._write_chunk(frame({"content": s}))
+
+        error, reason = None, None
+        if budget_exhausted():
+            reason = f"daily Inkling GPU budget ({_daily_budget_sec() / 60:g} min) used"
+        else:
+            t0 = time.time()
+            try:
+                result, error = _completion_stream(messages, tools, on_delta, model, max_tokens, effort)
+            except Exception as e:  # noqa: BLE001
+                result, error = None, friendly_error(f"{type(e).__name__}: {e}")
+            if not used_no_gpu(error):
+                add_gpu_seconds(time.time() - t0)
+            if not error:
+                self._finish_inkling(frame, result)
+                return
+            if not emitted:
+                reason = short_reason(error)
+        if reason:
+            ok, why = self._fallback_stream(body, frame, reason)
+            if ok:
+                return
+            error = f"{error} (free fallback unavailable: {why})" if error else (
+                f"[hermes-inkling] {reason}; free fallback unavailable: {why}"
             )
-        except Exception as e:  # noqa: BLE001
-            result, error = None, friendly_error(f"{type(e).__name__}: {e}")
-        if error:
-            # Deliver as a normal assistant message and finish cleanly. An SSE
-            # error object makes clients retry, and each retry can burn GPU time.
-            self._write_chunk(frame({"content": error}))
-            self._write_chunk(frame({}, "stop"))
-            self._write_chunk(b"data: [DONE]\n\n")
-            self._write_chunk(b"")
-            return
+        # Deliver as a normal assistant message and finish cleanly. An SSE error
+        # object makes clients retry, and each retry can burn GPU time.
+        self._write_chunk(frame({"content": error}))
+        self._write_chunk(frame({}, "stop"))
+        self._write_chunk(b"data: [DONE]\n\n")
+        self._write_chunk(b"")
+
+    def _finish_inkling(self, frame, result):
         choice = result["choices"][0]
         if choice["message"].get("tool_calls"):
             self._write_chunk(frame({"tool_calls": [{
@@ -366,6 +524,30 @@ class Handler(BaseHTTPRequestHandler):
         self._write_chunk(frame({}, choice["finish_reason"]))
         self._write_chunk(b"data: [DONE]\n\n")
         self._write_chunk(b"")
+
+    def _fallback_stream(self, body, frame, reason):
+        """Pipe a free OpenRouter model's SSE stream to the client. Returns (ok, why_not)."""
+        key = openrouter_key()
+        if not key:
+            return False, "no OPENROUTER_API_KEY found"
+        try:
+            resp = open_fallback(fallback_payload(body, True), key)
+        except urllib.error.HTTPError as e:
+            return False, f"HTTP {e.code} from {FALLBACK_MODEL}"
+        except Exception as e:  # noqa: BLE001
+            return False, f"{type(e).__name__}"
+        print(f"[shim] fallback: {reason} -> {FALLBACK_MODEL}", file=sys.stderr)
+        self._write_chunk(frame({"content": f"[hermes-inkling] {reason}; answered by {FALLBACK_MODEL}.\n\n"}))
+        saw_done = False
+        with resp:
+            for line in resp:
+                if line.strip() == b"data: [DONE]":
+                    saw_done = True
+                self._write_chunk(line)
+        if not saw_done:
+            self._write_chunk(b"data: [DONE]\n\n")
+        self._write_chunk(b"")
+        return True, ""
 
     def _stream_begin(self, first_frame: bytes):
         self.send_response(200)
