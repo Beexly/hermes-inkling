@@ -173,6 +173,14 @@ def iter_chat(
                 yield out
         else:
             yield str(out)
+    # Iterating a failed Job just ends silently; result() re-raises the real
+    # error (e.g. ZeroGPU quota) instead of letting callers see "no output".
+    try:
+        job.result(timeout=10)
+    except Exception as e:  # noqa: BLE001
+        if "quota" in str(e).lower():
+            raise InklingError(str(e)) from e
+        raise
 
 
 @dataclass

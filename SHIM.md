@@ -53,10 +53,9 @@ custom-provider map and aliases.
   returns that as an OpenAI tool message, Hermes executes the tool with its own
   permissions, and posts the result back as a `tool` message; the shim feeds it
   into the next call. Up to 8 rounds per request.
-- The stream opens immediately, but the reply text arrives as one block when
-  the model returns (this shim does not forward partial tokens yet), so long
-  generations look idle for the duration. Each round also re-sends the full
-  transcript, so long sessions get slower and larger.
+- Replies stream: the Space's /chat yields cumulative snapshots and the shim
+  forwards only each new suffix as an SSE delta (see "Streaming, budgets and
+  quota" below). Each round re-sends the transcript, but the shim budgets it.
 - Tool reliability depends on Inkling emitting valid JSON. If it doesn't, you get
   plain text and Hermes answers from that — no crash.
 - The Space's ZeroGPU quota applies to every call. A refusal comes back as text
@@ -72,3 +71,34 @@ custom-provider map and aliases.
 - Replies that ignore tools → try `--reasoning`/lower token limits on the Space,
   or a shorter task; the model is asked for one JSON object and small prompts
   comply more reliably than long ones.
+
+## Streaming, budgets and quota
+
+Start with `start-shim.cmd` (or `py -m shim --port 8137`). The startup line shows
+the default reasoning effort. Every request logs one `prompt:` line (system and
+history sizes before -> after) and one `iter_chat:` line (chunks, first-chunk
+latency, total).
+
+GPU time on the Space is metered (ZeroGPU: roughly 25 GPU-minutes a day on Pro),
+and prefill cost grows with prompt size, so the shim budgets what it sends:
+
+| Env var | Default | What it caps |
+|---|---|---|
+| INKLING_SYSTEM_CHARS | 6000 | Hermes' system prompt (skills index is dropped first) |
+| INKLING_HISTORY_CHARS | 12000 | conversation turns, oldest dropped first |
+| INKLING_TOOL_RESULT_CHARS | 3000 | each tool result (head + tail kept) |
+| INKLING_TOOL_DESC_CHARS / INKLING_TOOLS_CHARS | 160 / 3500 | tool listing |
+| INKLING_EFFORT | low | none, minimal, low, medium, high (run `bench_effort.py` to choose) |
+| INKLING_READY_TIMEOUT | 45 | seconds to wait for a paused/starting Space before failing fast |
+| INKLING_MAX_ATTEMPTS | 2 | retries on an empty answer (each costs GPU seconds) |
+| INKLING_CONTEXT | 32768 | context length advertised on /v1/models so Hermes compresses early |
+
+Failures (quota exhausted, Space paused) come back as a normal assistant message
+starting `[hermes-inkling]`, not an SSE error, so clients do not retry-storm.
+The request body's `reasoning_effort` overrides INKLING_EFFORT.
+
+Known limit: while the model is thinking, the Space's /chat shows the thinking
+text as if it were the answer, then replaces it with the clean answer at the end.
+The shim never sends the clean answer twice, but thinking text can still appear in
+the stream. The permanent fix is on the Space side: see `docs/SPACE_PATCH.md`.
+Offline tests: `py -m unittest -v test_shim`.
