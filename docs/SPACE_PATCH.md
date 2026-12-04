@@ -1,7 +1,9 @@
 # Optional Space patch: stop /chat from showing thinking as the answer
 
-NOT applied. It edits `app.py` on the Beexly/hermes-inkling Space, which rebuilds and
-cold-starts it (about 3 minutes), so apply it deliberately.
+APPLIED to the Space as commit 02252514 (+13/-3 lines, rebuild about 3 minutes, verified live).
+To revert, re-upload the original `app.py` from commit 3c07ded2:
+`hf_hub_download('Beexly/hermes-inkling','app.py',repo_type='space',revision='3c07ded2')` then
+`upload_file(..., path_in_repo='app.py', repo_type='space')`.
 
 Cause: in `chat()` the answer only parses once `<|end_message|>` arrives. Until then
 `parse_completion` falls back to the raw text with markers stripped, which is the

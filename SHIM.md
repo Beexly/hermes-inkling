@@ -85,14 +85,15 @@ and prefill cost grows with prompt size, so the shim budgets what it sends:
 | Env var | Default | What it caps |
 |---|---|---|
 | INKLING_SYSTEM_CHARS | 6000 | Hermes' system prompt (skills index is dropped first) |
-| INKLING_HISTORY_CHARS | 12000 | conversation turns, oldest dropped first |
+| INKLING_HISTORY_CHARS | 24000 | conversation turns, oldest dropped first |
 | INKLING_TOOL_RESULT_CHARS | 3000 | each tool result (head + tail kept) |
 | INKLING_TOOL_DESC_CHARS / INKLING_TOOLS_CHARS | 160 / 3500 | tool listing |
 | INKLING_EFFORT | minimal | none, minimal, low, medium, high (run `bench_effort.py` to choose) |
 | INKLING_READY_TIMEOUT | 45 | seconds to wait for a paused/starting Space before failing fast |
 | INKLING_MAX_ATTEMPTS | 2 | retries on an empty answer (each costs GPU seconds) |
-| INKLING_DAILY_GPU_MIN | 5 | Inkling GPU-minutes per day (0 = never); ledger in `~/.hermes-inkling/gpu_ledger.json` |
-| INKLING_FALLBACK_MODEL | nvidia/nemotron-3.5-lightning:free | free OpenRouter model used when Inkling is spent/down |
+| INKLING_DAILY_GPU_MIN | 10 | Inkling GPU-minutes per day (0 = never). Unused days bank up to 3 days. Ledger: `~/.hermes-inkling/gpu_ledger.json` |
+| INKLING_LONG_CHARS | 100000 | conversations longer than this go straight to the free 1M-context models |
+| INKLING_FALLBACK_MODEL | nemotron-3.5-lightning, nemotron-3-ultra-550b, particle-1, gemma-4-31b (all `:free`) | comma list, tried in order |
 | INKLING_CONTEXT | 32768 | context length advertised on /v1/models so Hermes compresses early |
 
 Failures (quota exhausted, Space paused) come back as a normal assistant message
@@ -119,3 +120,19 @@ read from `OPENROUTER_API_KEY` or Hermes' own `.env`; it is never logged.
 
 Measured on the live Space (single samples, count-to-8 prompt): `none` 31.6 s total,
 `minimal` 16.9 s. The model thinks at every setting, so `minimal` is the default.
+
+## Cost model (measured on the live Space, minimal effort)
+
+- 20-line reply, tiny prompt: 44 s of GPU.
+- Heavy turn, about 24K chars (~6K tokens) of context: 57 s, about $0.10 beyond the
+  free ZeroGPU allowance. 1M tokens all on Inkling would be ~170 such turns (~$16).
+- So the default 10 min/day (banked to 30) buys ~10 to 30 heavy turns on a busy day;
+  everything else, and anything over INKLING_LONG_CHARS, runs free on 1M-context models.
+- Inkling cannot take 1M tokens on this Space: ZeroGPU caps a call at 360 s, and prefill
+  runs at a few hundred tokens/s, so ~100K tokens per call is the ceiling.
+- `/health` shows the remaining balance.
+
+## Space patch
+
+Applied to the Space as commit 02252514 (see docs/SPACE_PATCH.md). Live check: the
+reply for "count to 20" is exactly the 20 lines, with no thinking text.
