@@ -9,6 +9,7 @@ the Space is metered), and turns Space/quota failures into readable messages.
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -54,7 +55,19 @@ CLIENT_EFFORT = os.environ.get("INKLING_CLIENT_EFFORT", "0") == "1"
 # (wall time of each Inkling call, which slightly over-counts) and, once the daily
 # budget is spent or Inkling is unavailable, forwards the request to a free
 # OpenRouter model instead of failing. 0 minutes = never use Inkling; unset = 5.
-FALLBACK_MODEL = os.environ.get("INKLING_FALLBACK_MODEL", "nvidia/nemotron-3.5-lightning:free")
+# Free models with 1M context + tool calling, tried in order (OpenRouter `models` routing
+# moves on if one is rate-limited or down).
+FALLBACK_MODELS = [m.strip() for m in os.environ.get(
+    "INKLING_FALLBACK_MODEL",
+    "nvidia/nemotron-3.5-lightning:free,nvidia/nemotron-3-ultra-550b-a55b:free,"
+    "particle-ai/particle-1:free,google/gemma-4-31b-it:free",
+).split(",") if m.strip()]
+FALLBACK_MODEL = FALLBACK_MODELS[0]
+# Conversations longer than this (chars, excluding the system prompt) go straight to the
+# free long-context models: Inkling's Space handles ~100K tokens per call at most and every
+# token of prefill is paid GPU time. 0 disables.
+LONG_CHARS = _env_int("INKLING_LONG_CHARS", 100000)
+BANK_DAYS = 3  # unused daily budget carries over for this many days
 FALLBACK_URL = os.environ.get("INKLING_FALLBACK_URL", "https://openrouter.ai/api/v1/chat/completions")
 FALLBACK_FIELDS = ("messages", "tools", "tool_choice", "temperature", "top_p", "max_tokens", "stop")
 _LEDGER_LOCK = threading.Lock()
@@ -62,36 +75,71 @@ _LEDGER_LOCK = threading.Lock()
 
 def _daily_budget_sec() -> float:
     try:
-        return max(0.0, float(os.environ.get("INKLING_DAILY_GPU_MIN", "5"))) * 60
+        return max(0.0, float(os.environ.get("INKLING_DAILY_GPU_MIN", "10"))) * 60
     except ValueError:
-        return 300.0
+        return 600.0
 
 
 def _ledger_path() -> Path:
     return Path(os.environ.get("INKLING_LEDGER") or (Path.home() / ".hermes-inkling" / "gpu_ledger.json"))
 
 
-def gpu_seconds_today() -> float:
+def _read_ledger():
+    """Return (balance_seconds, today). The balance gains one day's allowance per elapsed
+    day, capped at BANK_DAYS days, so an every-other-day user can spend two days at once."""
+    daily = _daily_budget_sec()
+    today = datetime.date.today()
     try:
         data = json.loads(_ledger_path().read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return 0.0
-    return float(data.get("seconds", 0)) if data.get("date") == time.strftime("%Y-%m-%d") else 0.0
+        last = datetime.date.fromisoformat(data["date"])
+        balance = float(data["balance"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return daily, today
+    days = max(0, (today - last).days)
+    return min(daily * BANK_DAYS, balance + days * daily), today
+
+
+def gpu_balance_seconds() -> float:
+    return _read_ledger()[0]
 
 
 def add_gpu_seconds(seconds: float) -> None:
     with _LEDGER_LOCK:
+        balance, today = _read_ledger()
+        balance -= max(0.0, seconds)
         path = _ledger_path()
-        total = gpu_seconds_today() + max(0.0, seconds)
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"date": time.strftime("%Y-%m-%d"), "seconds": round(total, 1)}), encoding="utf-8")
+            path.write_text(json.dumps({"date": today.isoformat(), "balance": round(balance, 1)}), encoding="utf-8")
         except OSError as e:
             print(f"[shim] could not write GPU ledger: {e}", file=sys.stderr)
 
 
 def budget_exhausted() -> bool:
-    return gpu_seconds_today() >= _daily_budget_sec()
+    return gpu_balance_seconds() <= 0
+
+
+def conversation_chars(messages) -> int:
+    total = 0
+    for m in messages:
+        if m.get("role") == "system":
+            continue
+        c = m.get("content")
+        total += len(c) if isinstance(c, str) else len(json.dumps(c, default=str)) if c else 0
+        for tc in m.get("tool_calls") or []:
+            total += len(str((tc.get("function") or {}).get("arguments", "")))
+    return total
+
+
+def route_reason(messages):
+    """Why this request should skip Inkling and use the free tier, or None to use Inkling."""
+    if budget_exhausted():
+        return f"Inkling GPU budget used ({_daily_budget_sec() / 60:g} min/day, banked {BANK_DAYS} days)"
+    if LONG_CHARS and openrouter_key():
+        n = conversation_chars(messages)
+        if n > LONG_CHARS:
+            return f"conversation is {n // 1000}K chars, beyond what Inkling's GPU can take"
+    return None
 
 
 def openrouter_key():
@@ -121,6 +169,8 @@ def openrouter_key():
 def fallback_payload(body: dict, stream: bool) -> dict:
     payload = {k: body[k] for k in FALLBACK_FIELDS if body.get(k) is not None}
     payload["model"] = FALLBACK_MODEL
+    if len(FALLBACK_MODELS) > 1:
+        payload["models"] = FALLBACK_MODELS
     payload["stream"] = stream
     return payload
 
@@ -136,6 +186,10 @@ def open_fallback(payload: dict, key: str):
         },
     )
     return urllib.request.urlopen(req, timeout=120)
+
+
+def notice(reason: str) -> str:
+    return f"[hermes-inkling] {reason}; answered by free model ({FALLBACK_MODEL} preferred).\n\n"
 
 
 def short_reason(error) -> str:
@@ -401,7 +455,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path in ("/health", "/healthz"):
             self._send(200, {
                 "ok": True, "model": DEFAULT_MODEL, "space": SPACE, "effort": DEFAULT_EFFORT,
-                "gpu_seconds_today": round(gpu_seconds_today()), "gpu_budget_seconds": round(_daily_budget_sec()),
+                "gpu_balance_seconds": round(gpu_balance_seconds()), "gpu_daily_seconds": round(_daily_budget_sec()),
                 "fallback": FALLBACK_MODEL if openrouter_key() else None,
             })
         else:
@@ -435,9 +489,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _non_stream(self, body, messages, tools, model, max_tokens, effort):
         error, reason = None, None
-        if budget_exhausted():
-            reason = f"daily Inkling GPU budget ({_daily_budget_sec() / 60:g} min) used"
-        else:
+        reason = route_reason(messages)
+        if reason is None:
             t0 = time.time()
             result, error = _completion(messages, tools, model, max_tokens, effort)
             if not used_no_gpu(error):
@@ -453,7 +506,7 @@ class Handler(BaseHTTPRequestHandler):
                     out = json.loads(resp.read())
                 msg = (out.get("choices") or [{}])[0].get("message") or {}
                 if isinstance(msg.get("content"), str):
-                    msg["content"] = f"[hermes-inkling] {reason}; answered by {FALLBACK_MODEL}.\n\n" + msg["content"]
+                    msg["content"] = notice(reason) + msg["content"]
                 self._send(200, out)
                 return
             except Exception as e:  # noqa: BLE001
@@ -483,9 +536,8 @@ class Handler(BaseHTTPRequestHandler):
             self._write_chunk(frame({"content": s}))
 
         error, reason = None, None
-        if budget_exhausted():
-            reason = f"daily Inkling GPU budget ({_daily_budget_sec() / 60:g} min) used"
-        else:
+        reason = route_reason(messages)
+        if reason is None:
             t0 = time.time()
             try:
                 result, error = _completion_stream(messages, tools, on_delta, model, max_tokens, effort)
@@ -537,7 +589,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:  # noqa: BLE001
             return False, f"{type(e).__name__}"
         print(f"[shim] fallback: {reason} -> {FALLBACK_MODEL}", file=sys.stderr)
-        self._write_chunk(frame({"content": f"[hermes-inkling] {reason}; answered by {FALLBACK_MODEL}.\n\n"}))
+        self._write_chunk(frame({"content": notice(reason)}))
         saw_done = False
         with resp:
             for line in resp:

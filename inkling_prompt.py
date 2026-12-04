@@ -39,7 +39,7 @@ def budgets() -> dict:
     """Current budgets in characters (0 disables a limit). Read per call so env edits apply."""
     return {
         "system": _env_int("INKLING_SYSTEM_CHARS", 6000),
-        "history": _env_int("INKLING_HISTORY_CHARS", 12000),
+        "history": _env_int("INKLING_HISTORY_CHARS", 24000),
         "tool_result": _env_int("INKLING_TOOL_RESULT_CHARS", 3000),
         "tool_desc": _env_int("INKLING_TOOL_DESC_CHARS", 160),
         "tools_total": _env_int("INKLING_TOOLS_CHARS", 3500),

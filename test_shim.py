@@ -102,7 +102,7 @@ class PromptBudgetTests(unittest.TestCase):
             msgs.append({"role": "assistant", "content": f"answer {i} " + "a" * 800})
         msgs.append({"role": "user", "content": "final question"})
         sp, up = inkling_prompt.build_messages(msgs)
-        self.assertLessEqual(len(up), 12000 + 200)
+        self.assertLessEqual(len(up), inkling_prompt.budgets()["history"] + 200)
         self.assertTrue(up.rstrip().endswith("USER: final question"))
         self.assertIn("earlier message(s) omitted", up)
 
@@ -332,11 +332,12 @@ class HttpStreamTests(unittest.TestCase):
         tools = [{"type": "function", "function": {"name": "terminal", "description": "d"}}]
         resp, lines, _ = self.post_stream(fake, extra={"reasoning_effort": "high", "tools": tools, "temperature": 0.3})
         frames, text = self.frames_text(lines)
-        self.assertIn("ZeroGPU quota exhausted; answered by " + shim.FALLBACK_MODEL, text)
+        self.assertIn("ZeroGPU quota exhausted; answered by free model (" + shim.FALLBACK_MODEL, text)
         self.assertTrue(text.endswith("Hello"))
         self.assertEqual(lines[-1], "data: [DONE]")
         p = cap["payload"]
         self.assertEqual((p["model"], p["stream"], p["temperature"], p["tools"]), (shim.FALLBACK_MODEL, True, 0.3, tools))
+        self.assertEqual(p["models"], shim.FALLBACK_MODELS)  # chain: next free model if one is rate-limited
         self.assertNotIn("reasoning_effort", p)
         self.assertEqual(p["messages"][0]["content"], "Count from 1 to 5")  # untrimmed original
         self.assertEqual(cap["key"], "test-key")
@@ -349,16 +350,48 @@ class HttpStreamTests(unittest.TestCase):
         _, lines, _ = self.post_stream(fake)
         _, text = self.frames_text(lines)
         self.assertEqual(len(fake.calls), 0)
-        self.assertIn("daily Inkling GPU budget (1 min) used", text)
+        self.assertIn("Inkling GPU budget used (1 min/day", text)
         self.assertTrue(text.endswith("Hello"))
 
     def test_inkling_calls_are_charged_to_the_ledger(self):
-        before = shim.gpu_seconds_today()
+        before = shim.gpu_balance_seconds()
         self.post_stream(FakeSpace(["a", "ab", "abc"], delay=0.2))
-        self.assertGreater(shim.gpu_seconds_today() - before, 0.5)
+        self.assertGreater(before - shim.gpu_balance_seconds(), 0.5)
+        mid = shim.gpu_balance_seconds()
         self.post_stream(FakeSpace(exc=InklingError("ZeroGPU quota exhausted")))  # refused call costs nothing
-        mid = shim.gpu_seconds_today()
-        self.assertLess(mid - before, 5)
+        self.assertLess(mid - shim.gpu_balance_seconds(), 1)
+
+    def test_unused_days_bank_up_to_the_cap(self):
+        ledger = os.environ["INKLING_LEDGER"]
+        two_ago = (shim.datetime.date.today() - shim.datetime.timedelta(days=2)).isoformat()
+        with open(ledger, "w") as f:
+            json.dump({"date": two_ago, "balance": 100}, f)
+        self.assertEqual(round(shim.gpu_balance_seconds()), 100 + 2 * 600)
+        long_ago = (shim.datetime.date.today() - shim.datetime.timedelta(days=30)).isoformat()
+        with open(ledger, "w") as f:
+            json.dump({"date": long_ago, "balance": 100}, f)
+        self.assertEqual(round(shim.gpu_balance_seconds()), 600 * shim.BANK_DAYS)
+
+    def test_zero_daily_minutes_means_never_use_inkling(self):
+        os.environ["INKLING_DAILY_GPU_MIN"] = "0"
+        self.assertTrue(shim.budget_exhausted())
+
+    def test_very_long_conversation_goes_to_free_long_context_model(self):
+        self.use_fallback(UPSTREAM)
+        fake = FakeSpace(["should not run"])
+        big = "x" * (shim.LONG_CHARS + 5000)
+        _, lines, _ = self.post_stream(fake, content=big)
+        _, text = self.frames_text(lines)
+        self.assertEqual(len(fake.calls), 0)
+        self.assertIn("beyond what Inkling's GPU can take", text)
+        self.assertTrue(text.endswith("Hello"))
+
+    def test_long_conversation_without_key_still_uses_inkling_trimmed(self):
+        fake = FakeSpace(["ok"], delay=0.01)  # setUp: no key
+        big = "x" * (shim.LONG_CHARS + 5000)
+        self.post_stream(fake, content=big)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertLess(len(fake.calls[0][0]), shim.LONG_CHARS)
 
     def test_no_key_gives_readable_message_with_reset_time(self):
         fake = FakeSpace(exc=InklingError("ZeroGPU quota exhausted ... Try again in 19:27:54"))
