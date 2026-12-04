@@ -230,7 +230,21 @@ class HttpStreamTests(unittest.TestCase):
         self.assertEqual(lines[-1], "data: [DONE]")
         self.assertEqual(len(fake.calls), 1)  # no retry storm on a refused call
 
+    def test_client_effort_ignored_by_default(self):
+        fake = FakeSpace(["ok"], delay=0.01)
+        shim.iter_chat = fake
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        payload = {"model": "inkling", "stream": True, "reasoning_effort": "high",
+                   "messages": [{"role": "user", "content": "hi"}]}
+        conn.request("POST", "/v1/chat/completions", json.dumps(payload), {"Content-Type": "application/json"})
+        conn.getresponse().read()
+        conn.close()
+        self.assertEqual(fake.calls[0][1]["reasoning_effort"], shim.DEFAULT_EFFORT)
+        self.assertNotEqual(shim.DEFAULT_EFFORT, "high")
+
     def test_reasoning_effort_passthrough_and_prompt_trim(self):
+        shim.CLIENT_EFFORT = True
+        self.addCleanup(setattr, shim, "CLIENT_EFFORT", False)
         fake = FakeSpace(["ok"], delay=0.01)
         big = "<available_skills>" + "s" * 50000 + "</available_skills>"
         shim.iter_chat = fake

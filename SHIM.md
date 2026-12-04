@@ -95,7 +95,9 @@ and prefill cost grows with prompt size, so the shim budgets what it sends:
 
 Failures (quota exhausted, Space paused) come back as a normal assistant message
 starting `[hermes-inkling]`, not an SSE error, so clients do not retry-storm.
-The request body's `reasoning_effort` overrides INKLING_EFFORT.
+Hermes sends `reasoning_effort` (often `high`) on every call; the shim ignores it and
+uses INKLING_EFFORT, because thinking tokens are GPU seconds. Set
+INKLING_CLIENT_EFFORT=1 to let the request override it.
 
 Known limit: while the model is thinking, the Space's /chat shows the thinking
 text as if it were the answer, then replaces it with the clean answer at the end.

@@ -41,6 +41,9 @@ CONTEXT_LENGTH = _env_int("INKLING_CONTEXT", 32768)  # advertised to Hermes for 
 DEFAULT_EFFORT = os.environ.get("INKLING_EFFORT", "low")
 if DEFAULT_EFFORT not in REASONING_EFFORTS:
     DEFAULT_EFFORT = "low"
+# Hermes sends reasoning_effort (often "high") on every call. Thinking tokens are
+# GPU seconds on a metered quota, so the shim's own setting wins unless opted in.
+CLIENT_EFFORT = os.environ.get("INKLING_CLIENT_EFFORT", "0") == "1"
 
 
 def _sse(obj) -> bytes:
@@ -261,6 +264,8 @@ def _completion_stream(messages, tools, on_delta, model, max_new_tokens=1024, ef
 
 
 def _pick_effort(body: dict) -> str:
+    if not CLIENT_EFFORT:
+        return DEFAULT_EFFORT
     asked = body.get("reasoning_effort")
     if asked is None and isinstance(body.get("reasoning"), dict):
         asked = body["reasoning"].get("effort")
@@ -378,12 +383,23 @@ class Handler(BaseHTTPRequestHandler):
         print(f"[shim] {fmt % args}", file=sys.stderr)
 
 
+class QuietServer(ThreadingHTTPServer):
+    """Clients (Hermes, curl) drop connections routinely; don't print a traceback each time."""
+
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="OpenAI-compatible shim for Beexly/hermes-inkling")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8137)
     args = parser.parse_args(argv)
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    server = QuietServer((args.host, args.port), Handler)
     print(f"[shim] http://{args.host}:{args.port}/v1 ready (space={SPACE}, effort={DEFAULT_EFFORT})", file=sys.stderr)
     try:
         server.serve_forever()
